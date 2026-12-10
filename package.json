@@ -8,7 +8,7 @@
   "scripts": {
     "build": "node ./node_modules/typescript/bin/tsc -p tsconfig.json",
     "pretest": "node ./node_modules/typescript/bin/tsc -p tsconfig.test.json",
-    "test": "node --test .test-dist/tests/bitstream-adversarial.test.js .test-dist/tests/wire-resync-upgrade.test.js .test-dist/tests/ledger-reconcile.test.js .test-dist/tests/fuzz-regression.test.js",
+    "test": "node --test .test-dist/tests/bitstream-adversarial.test.js .test-dist/tests/wire-resync-upgrade.test.js .test-dist/tests/ledger-reconcile.test.js .test-dist/tests/fuzz-regression.test.js .test-dist/tests/auth-quarantine.test.js",
     "verify:fixture": "node dist/cli/main.js fixture-verify --fixture fixtures/community-evening-spool.json"
   },
   "devDependencies": {

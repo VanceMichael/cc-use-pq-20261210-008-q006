@@ -9,12 +9,37 @@ export const STBF_MAGIC_U32 = 0x53544246;
 export const STBF_HEADER_BYTES = 24;
 
 export const LZ_STREAM_MAGIC_BYTE = 0xa5;
-export type SupportedWireVersion = 1 | 2;
+export type SupportedWireVersion = 1 | 2 | 3;
+export type SupportedContainerVersion = 1 | 2;
 
 export const FRAME_OP_MASK = 0x0f;
 export const FRAME_FLAG_COMPRESSED = 0x10;
 export const FRAME_FLAG_HAS_EXT = 0x20;
+/**
+ * STBF v3 认证帧标志位。低 6 位与 v1/v2 完全兼容，额外置位 0x40 表示
+ * 帧体之后紧随一个 HMAC-SHA256 认证尾段。
+ */
+export const FRAME_FLAG_AUTHENTICATED = 0x40;
 export const FRAME_KNOWN_BITS_MASK = 0x3f;
+export const FRAME_KNOWN_BITS_MASK_V3 = 0x7f;
+
+/**
+ * 认证尾段（位于 STBF 帧体之后）：
+ *   magic(4) | version(1) | boothIdLen(1) | boothId(L) |
+ *   keySlotId(2) | keyGeneration(4) | authBatchId(4) | authSeq(4) | tag(32)
+ * 标签覆盖范围恰为帧起点至标签前的全部连续字节（帧头 + 帧体 + 尾段元数据）。
+ */
+export const AUTH_TRAILER_MAGIC_BYTES = Buffer.from([0x53, 0x56, 0x41, 0x55]);
+export const AUTH_TRAILER_MAGIC_U32 = 0x53564155;
+export const AUTH_TRAILER_VERSION = 1;
+export const AUTH_TAG_BYTES = 32;
+export const AUTH_TRAILER_METADATA_BYTES = 18;
+export const AUTH_TRAILER_FIXED_BYTES = AUTH_TRAILER_METADATA_BYTES + AUTH_TAG_BYTES;
+export const AUTH_TRAILER_MAX_BOOTH_ID_BYTES = 64;
+/** 协议上限：4(magic)+1(ver)+1(len)+L+14(元数据)+32(tag)。 */
+export const AUTH_TRAILER_MAX_BYTES = AUTH_TRAILER_FIXED_BYTES + AUTH_TRAILER_MAX_BOOTH_ID_BYTES;
+/** 除魔数与标签外的尾段固定开销：ver(1)+len(1)+slot(2)+gen(4)+batch(4)+seq(4)。 */
+export const AUTH_TRAILER_OVERHEAD_BYTES = 6 + 14 + AUTH_TAG_BYTES;
 
 export const V1_BITMAP_SEAT_ZONE = 0x01;
 export const V1_BITMAP_PERK_CODE = 0x02;
@@ -32,6 +57,37 @@ export const TLV_TAG_MERCHANT_CODE = 0x02;
 export const TLV_TAG_TERMINAL_REV = 0x03;
 export const TLV_TAG_UPGRADED_FROM_V1 = 0x10;
 export const TLV_TAG_SOURCE_OFFSET = 0x11;
+export const TLV_TAG_ORIGIN_TRUST_LEVEL = 0x12;
+export const TLV_TAG_ORIGIN_KEY_SLOT = 0x13;
+export const TLV_TAG_ORIGIN_KEY_GENERATION = 0x14;
+export const TLV_TAG_REAUTH_MIGRATION_SLOT = 0x15;
+
+/**
+ * 每帧原始信任等级。升级重签时必须在受签名保护的溯源扩展中如实固化，
+ * 严禁把历史未签名 v1 帧洗白为现场硬件直签等级。
+ */
+export type FrameTrustLevel =
+  | 'HARDWARE_HMAC_VERIFIED'
+  | 'RETIRED_KEY_HMAC_VERIFIED'
+  | 'UNSIGNED_V1_ACCEPTED'
+  | 'UPGRADED_REAUTHENTICATED'
+  | 'UNTRUSTED';
+
+export const TRUST_LEVEL_TO_CODE: Readonly<Record<FrameTrustLevel, number>> = {
+  HARDWARE_HMAC_VERIFIED: 1,
+  RETIRED_KEY_HMAC_VERIFIED: 2,
+  UNSIGNED_V1_ACCEPTED: 3,
+  UPGRADED_REAUTHENTICATED: 4,
+  UNTRUSTED: 0,
+};
+
+export const CODE_TO_TRUST_LEVEL: Readonly<Record<number, FrameTrustLevel>> = {
+  0: 'UNTRUSTED',
+  1: 'HARDWARE_HMAC_VERIFIED',
+  2: 'RETIRED_KEY_HMAC_VERIFIED',
+  3: 'UNSIGNED_V1_ACCEPTED',
+  4: 'UPGRADED_REAUTHENTICATED',
+};
 
 export type StubOperation = 'ISSUE_STUB' | 'REDEEM_PERK' | 'AMEND_NOTE' | 'CHECKPOINT_SEAL';
 
@@ -60,7 +116,13 @@ export type DecodeErrorCode =
   | 'BITSTREAM_VARINT_OVERLONG' | 'BITSTREAM_ZERO_OFFSET' | 'BITSTREAM_BACKREF_OOB'
   | 'BITSTREAM_PADDING_NONZERO' | 'BITSTREAM_LENGTH_MISMATCH'
   | 'PAYLOAD_MALFORMED_FIELD' | 'PAYLOAD_INVALID_UTF8' | 'PAYLOAD_TLV_TRUNCATED'
-  | 'PAYLOAD_TLV_DUPLICATE_TAG' | 'PAYLOAD_TLV_COUNT_EXCEEDED' | 'PAYLOAD_DOMAIN_CONSTRAINT';
+  | 'PAYLOAD_TLV_DUPLICATE_TAG' | 'PAYLOAD_TLV_COUNT_EXCEEDED' | 'PAYLOAD_DOMAIN_CONSTRAINT'
+  | 'AUTH_TRAILER_MISSING' | 'AUTH_TRAILER_MALFORMED' | 'AUTH_TAG_MISMATCH'
+  | 'AUTH_UNKNOWN_KEY_SLOT' | 'AUTH_KEY_BOOTH_SCOPE_MISMATCH' | 'AUTH_KEY_NOT_YET_EFFECTIVE'
+  | 'AUTH_KEY_GENERATION_RETIRED' | 'AUTH_SEQ_REPLAYED' | 'AUTH_SEQ_OUT_OF_ORDER'
+  | 'AUTH_BATCH_SCOPE_MISMATCH' | 'AUTH_STRICT_REQUIRED' | 'AUTH_POLICY_REJECTED'
+  | 'AUTH_MIGRATION_TARGET_INVALID' | 'AUTH_MIGRATION_TRUST_SOURCE_MISSING'
+  | 'AUTH_QUARANTINE_ACTIVE' | 'AUTH_SIGNATURE_INVALID';
 
 export class WireCodecError extends Error {
   public readonly code: DecodeErrorCode;
@@ -86,6 +148,8 @@ export interface DecodeBudget {
   readonly maxFramesPerArchive: number;
   readonly maxTlvCount: number;
   readonly maxStringFieldBytes: number;
+  readonly maxAuthTrailerBytes: number;
+  readonly maxHmacFramesPerArchive: number;
 }
 
 export const DEFAULT_DECODE_BUDGET: DecodeBudget = {
@@ -100,6 +164,8 @@ export const DEFAULT_DECODE_BUDGET: DecodeBudget = {
   maxFramesPerArchive: 10_000,
   maxTlvCount: 16,
   maxStringFieldBytes: 512,
+  maxAuthTrailerBytes: 4 + 1 + 1 + AUTH_TRAILER_MAX_BOOTH_ID_BYTES + AUTH_TRAILER_FIXED_BYTES,
+  maxHmacFramesPerArchive: 10_000,
 };
 
 export function resolveDecodeBudget(overrides?: Partial<DecodeBudget>): DecodeBudget {
@@ -131,11 +197,13 @@ export interface StubRecord {
 }
 
 export interface ContainerHeader {
-  readonly containerVersion: SupportedWireVersion;
+  readonly containerVersion: SupportedContainerVersion;
   readonly flags: number;
   readonly venueEpoch: number;
   readonly createdAtSec: number;
   readonly headerCrc16: number;
+  /** 容器头标志位 0x01 表示本卷要求强制帧认证（缺省未签名帧将被拒绝）。 */
+  readonly requiresAuthentication: boolean;
 }
 
 export interface WireFrameHeader {
@@ -143,12 +211,31 @@ export interface WireFrameHeader {
   readonly operation: StubOperation;
   readonly compressed: boolean;
   readonly hasExtensions: boolean;
+  readonly authenticated: boolean;
   readonly recordSeq: number;
   readonly compressedLength: number;
   readonly uncompressedLength: number;
   readonly payloadCrc32c: number;
   readonly headerCrc16: number;
 }
+
+/** 通过认证尾段元数据解析出的密钥槽引用与批次内认证序号。 */
+export interface FrameAuthReference {
+  readonly trailerStartOffset: number;
+  readonly trailerEndOffset: number;
+  readonly authTrailerVersion: number;
+  readonly boothId: string;
+  readonly keySlotId: number;
+  readonly keyGeneration: number;
+  readonly authBatchId: number;
+  readonly authSeq: number;
+}
+
+export type FrameAuthState =
+  | 'UNSIGNED'
+  | 'AUTHENTICATED'
+  | 'AUTHENTICATED_RETIRED_KEY'
+  | 'AUTH_FAILED';
 
 export interface WireFrameEnvelope {
   readonly frameIndex: number;
@@ -161,6 +248,12 @@ export interface WireFrameEnvelope {
   readonly rawSha256: string;
   readonly logicalDigest: string;
   readonly record: StubRecord;
+  /** 帧级认证状态：未签名 v1/v2 帧为 UNSIGNED，通过验签后为 AUTHENTICATED*。 */
+  readonly authState: FrameAuthState;
+  /** 认证尾段引用元数据；未签名帧为 null。 */
+  readonly authReference: FrameAuthReference | null;
+  /** 本帧解码时实际采用的信任等级（升级重签溯源依赖此值）。 */
+  readonly trustLevel: FrameTrustLevel;
 }
 
 export interface CorruptSpanDiagnostic {

@@ -1,4 +1,4 @@
-import { SupportedWireVersion, WireFrameEnvelope } from '../protocol/constants';
+import { FrameAuthState, FrameTrustLevel, SupportedWireVersion, WireFrameEnvelope } from '../protocol/constants';
 import { ArchiveScanResult } from '../wire/resyncScanner';
 
 export type EvidenceClassification =
@@ -19,6 +19,24 @@ export interface FrameEvidenceEntry {
   readonly rawSha256: string;
   readonly logicalDigest: string;
   readonly classification: EvidenceClassification;
+  /** 帧级验签状态与信任等级：跨版本/跨台对账时保留原始认证证据。 */
+  readonly authState: FrameAuthState;
+  readonly trustLevel: FrameTrustLevel;
+  readonly keySlotId: number | null;
+  readonly keyGeneration: number | null;
+  readonly authSeq: number | null;
+}
+
+/** 按服务台聚合的故障域隔离对账结果。 */
+export interface BoothReconciliationSummary {
+  readonly boothId: string;
+  readonly acceptedFrames: number;
+  readonly authenticatedFrames: number;
+  readonly unsignedFrames: number;
+  readonly retiredKeyFrames: number;
+  readonly confirmedDiscountCents: number;
+  readonly frozenConflictCents: number;
+  readonly frozenConflictStubs: number;
 }
 
 export interface StubLedgerEntry {
@@ -58,6 +76,10 @@ export interface ReconciliationSummary {
   readonly confirmedDiscountCents: number;
   readonly frozenConflictCents: number;
   readonly checkpointSealCount: number;
+  readonly authenticatedFrames: number;
+  readonly unsignedFrames: number;
+  readonly retiredKeyFrames: number;
+  readonly byBooth: readonly BoothReconciliationSummary[];
 }
 
 export interface LedgerSnapshot {
@@ -112,6 +134,14 @@ export class EvidenceLedger {
   private crossVersionEquivDuplicates = 0;
   private conflictingPayloadDuplicates = 0;
   private unissuedStubAnomalies = 0;
+  private authenticatedFrames = 0;
+  private unsignedFrames = 0;
+  private retiredKeyFrames = 0;
+  private readonly boothStats = new Map<string, {
+    acceptedFrames: number; authenticatedFrames: number; unsignedFrames: number;
+    retiredKeyFrames: number; confirmedDiscountCents: number; frozenConflictCents: number;
+    frozenConflictStubs: number;
+  }>();
 
   private getOrCreateStub(stubSerial: string): MutableStubState {
     let entry = this.stubTable.get(stubSerial);
@@ -140,11 +170,46 @@ export class EvidenceLedger {
       recordSeq: envelope.record.recordSeq, startOffset: envelope.startOffset, endOffset: envelope.endOffset,
       frameVersion: envelope.frameVersion, wasCompressed: envelope.wasCompressed,
       rawSha256: envelope.rawSha256, logicalDigest: envelope.logicalDigest, classification,
+      authState: envelope.authState,
+      trustLevel: envelope.trustLevel,
+      keySlotId: envelope.authReference?.keySlotId ?? null,
+      keyGeneration: envelope.authReference?.keyGeneration ?? null,
+      authSeq: envelope.authReference?.authSeq ?? null,
     };
+  }
+
+  private boothStat(boothId: string): {
+    acceptedFrames: number; authenticatedFrames: number; unsignedFrames: number;
+    retiredKeyFrames: number; confirmedDiscountCents: number; frozenConflictCents: number;
+    frozenConflictStubs: number;
+  } {
+    let stat = this.boothStats.get(boothId);
+    if (!stat) {
+      stat = {
+        acceptedFrames: 0, authenticatedFrames: 0, unsignedFrames: 0, retiredKeyFrames: 0,
+        confirmedDiscountCents: 0, frozenConflictCents: 0, frozenConflictStubs: 0,
+      };
+      this.boothStats.set(boothId, stat);
+    }
+    return stat;
+  }
+
+  private recordAuthStats(envelope: WireFrameEnvelope): void {
+    const stat = this.boothStat(envelope.record.boothId);
+    stat.acceptedFrames += 1;
+    if (envelope.authState === 'AUTHENTICATED') {
+      this.authenticatedFrames += 1; stat.authenticatedFrames += 1;
+    } else if (envelope.authState === 'AUTHENTICATED_RETIRED_KEY') {
+      this.authenticatedFrames += 1; stat.authenticatedFrames += 1;
+      this.retiredKeyFrames += 1; stat.retiredKeyFrames += 1;
+    } else if (envelope.authState === 'UNSIGNED') {
+      this.unsignedFrames += 1; stat.unsignedFrames += 1;
+    }
   }
 
   public ingestEnvelope(envelope: WireFrameEnvelope, sourceLabel = 'default-spool'): EvidenceClassification {
     this.totalIngestedFrames += 1;
+    this.recordAuthStats(envelope);
     const { record } = envelope;
     const seqKey = `${record.boothId}#${record.recordSeq}`;
     const existingSeq = this.sequenceTable.get(seqKey);
@@ -285,6 +350,14 @@ export class EvidenceLedger {
         frozenConflictStubs += 1;
         frozenConflictCents += state.tentativeDiscountCents;
       }
+      if (state.issuedByBooth) {
+        const stat = this.boothStat(state.issuedByBooth);
+        if (state.status === 'REDEEMED') stat.confirmedDiscountCents += state.tentativeDiscountCents;
+        else if (state.status === 'FROZEN_CONFLICT') {
+          stat.frozenConflictCents += state.tentativeDiscountCents;
+          stat.frozenConflictStubs += 1;
+        }
+      }
       stubs.push({
         stubSerial: state.stubSerial, status: state.status, issuedByBooth: state.issuedByBooth,
         issuedAtSec: state.issuedAtSec, seatZone: state.seatZone, redeemedByBooth: state.redeemedByBooth,
@@ -309,6 +382,12 @@ export class EvidenceLedger {
         conflictingPayloadDuplicates: this.conflictingPayloadDuplicates, unissuedStubAnomalies: this.unissuedStubAnomalies,
         activeIssuedStubs, confirmedRedeemedStubs, frozenConflictStubs,
         confirmedDiscountCents, frozenConflictCents, checkpointSealCount: checkpoints.length,
+        authenticatedFrames: this.authenticatedFrames,
+        unsignedFrames: this.unsignedFrames,
+        retiredKeyFrames: this.retiredKeyFrames,
+        byBooth: [...this.boothStats.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([boothId, stat]) => ({ boothId, ...stat })),
       },
       stubs,
       checkpoints,

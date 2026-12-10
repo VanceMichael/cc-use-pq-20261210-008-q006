@@ -1,6 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { buildCraftedFrameWithValidCrcs, runAdversarialCampaign } from '../adversarial/fuzzCampaign';
+import {
+  AuthenticatedCampaignReport, buildAuthenticatedKeyRing, runAuthenticatedAdversarialCampaign,
+} from '../adversarial/authenticatedCampaign';
+import { OfflineKeyRing } from '../auth/keyring';
 import { StubRecord } from '../protocol/constants';
 import { EvidenceLedger, reconcileScannedFrames } from '../reconcile/evidenceLedger';
 import { encodeArchive, encodeRecordFrame } from '../wire/frameCodec';
@@ -149,6 +153,35 @@ function runUpgrade(args: readonly string[]): number {
   return 0;
 }
 
+/**
+ * 从 JSON 描述载入离线密钥环：
+ *   [{ "slotId":1, "boothId":"BOOTH-A", "keyGeneration":2, "effectiveFromSeq":1,
+ *      "retiredAtSeq":null, "secretHex":"..." }]
+ */
+export function loadKeyRingFile(filePath: string): OfflineKeyRing {
+  const raw = JSON.parse(readFileSync(resolve(process.cwd(), filePath), 'utf8')) as readonly {
+    readonly slotId: number; readonly boothId: string; readonly keyGeneration: number;
+    readonly effectiveFromSeq: number; readonly retiredAtSeq: number | null; readonly secretHex: string;
+  }[];
+  return OfflineKeyRing.fromDefinitions(raw.map((slot) => ({
+    slotId: slot.slotId, boothId: slot.boothId, keyGeneration: slot.keyGeneration,
+    effectiveFromSeq: slot.effectiveFromSeq, retiredAtSeq: slot.retiredAtSeq,
+    secret: Buffer.from(slot.secretHex, 'hex'),
+  })));
+}
+
+function runFuzzAuthCheck(args: readonly string[]): number {
+  const seed = Number.parseInt(readFlagValue(args, '--seed') ?? '20261210', 10);
+  const iterations = Number.parseInt(readFlagValue(args, '--iterations') ?? '90', 10);
+  if (!Number.isInteger(seed) || !Number.isInteger(iterations) || iterations < 1) {
+    process.stderr.write('种子与迭代次数必须为有效整数\n');
+    return 2;
+  }
+  const report: AuthenticatedCampaignReport = runAuthenticatedAdversarialCampaign({ seed, iterations });
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  return report.allInvariantsHeld ? 0 : 1;
+}
+
 function runFuzzCheck(args: readonly string[]): number {
   const seed = Number.parseInt(readFlagValue(args, '--seed') ?? '20261210', 10);
   const iterations = Number.parseInt(readFlagValue(args, '--iterations') ?? '60', 10);
@@ -161,6 +194,8 @@ function runFuzzCheck(args: readonly string[]): number {
   return report.allInvariantsHeld ? 0 : 1;
 }
 
+export { buildAuthenticatedKeyRing };
+
 export function runCli(argv: readonly string[]): number {
   const [subcommand, ...rest] = argv;
   switch (subcommand) {
@@ -168,8 +203,9 @@ export function runCli(argv: readonly string[]): number {
     case 'inspect': return runInspect(rest);
     case 'upgrade': return runUpgrade(rest);
     case 'fuzz-check': return runFuzzCheck(rest);
+    case 'fuzz-auth-check': return runFuzzAuthCheck(rest);
     default:
-      process.stderr.write('可用子命令: fixture-verify | inspect | upgrade | fuzz-check\n');
+      process.stderr.write('可用子命令: fixture-verify | inspect | upgrade | fuzz-check | fuzz-auth-check\n');
       return 2;
   }
 }
